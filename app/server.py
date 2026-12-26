@@ -13,6 +13,7 @@ import csv
 import json
 import shutil
 import sqlite3
+from difflib import SequenceMatcher
 import urllib.parse
 from datetime import datetime, date
 from flask import Flask, request, jsonify, render_template_string, send_from_directory, Response
@@ -1151,6 +1152,195 @@ def import_iigp_csv():
     return jsonify({"success": True, "imported_count": imported, "message": f"Imported/updated {imported} photographers from IIG/p tracker!"})
 
 
+def _normalize_name_tokens(name):
+    cleaned = re.sub(r"[.,\-_'/()]+", " ", (name or "").lower())
+    honorifics = {"dr", "mr", "mrs", "ms", "prof", "shri", "sri", "smt"}
+    tokens = [t for t in cleaned.split() if t and t not in honorifics]
+    return tokens, " ".join(tokens)
+
+
+def _is_initial_match(toks_a, toks_b):
+    """True when last names match closely and initials align in order with full tokens."""
+    if len(toks_a) < 2 or len(toks_b) < 2:
+        return False
+    shorter, longer = (toks_a, toks_b) if len(toks_a) <= len(toks_b) else (toks_b, toks_a)
+    if SequenceMatcher(None, shorter[-1], longer[-1]).ratio() < 0.85:
+        return False
+    # Check if at least one token is a 1-letter initial matching the other's token prefix
+    has_initial = any(len(t) == 1 for t in shorter[:-1]) or any(len(t) == 1 for t in longer[:-1])
+    if not has_initial:
+        return False
+    i = 0
+    for lt in longer[:-1]:
+        if i < len(shorter) - 1:
+            st = shorter[i]
+            if st == lt or (len(st) == 1 and lt.startswith(st)) or (len(lt) == 1 and st.startswith(lt)):
+                i += 1
+    return i == len(shorter) - 1
+
+
+def _level_rank(lvl):
+    if not lvl or lvl == "None":
+        return 0
+    m = re.search(r"(\d+)$", lvl)
+    return int(m.group(1)) if m else 1
+
+
+@app.route("/api/members/duplicates", methods=["GET"])
+def find_duplicate_members():
+    err = require_admin()
+    if err:
+        return err
+
+    conn = get_db()
+    summary = compute_all_members_summary(conn)
+    conn.close()
+
+    prepared = []
+    buckets = {}
+    for m in summary:
+        toks, norm = _normalize_name_tokens(m["full_name"])
+        if not toks:
+            continue
+        idx = len(prepared)
+        prepared.append((m, toks, norm))
+        keys = set()
+        if toks[-1]:
+            keys.add("L:" + toks[-1][:3])
+        if toks[0]:
+            keys.add("F:" + toks[0][:3])
+        if len(toks) >= 2:
+            keys.add("LF:" + toks[-1][0] + ":" + toks[0][0])
+        for k in keys:
+            buckets.setdefault(k, []).append(idx)
+
+    seen_pairs = set()
+    candidates = []
+    for idxs in buckets.values():
+        if len(idxs) > 120:
+            # Skip overly broad buckets to keep scan sub-second
+            continue
+        for i in range(len(idxs)):
+            for j in range(i + 1, len(idxs)):
+                ia, ib = idxs[i], idxs[j]
+                pair_key = (min(ia, ib), max(ia, ib))
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                ma, ta, na = prepared[ia]
+                mb, tb, nb = prepared[ib]
+
+                reason = None
+                score = 0
+                if na == nb:
+                    score, reason = 100, "Exact match (case / punctuation / title)"
+                elif _is_initial_match(ta, tb):
+                    score, reason = 93, "Initials vs full name"
+                elif len(ta) >= 2 and len(tb) >= 2 and sorted(ta) == sorted(tb):
+                    score, reason = 92, "Same words in different order"
+                elif SequenceMatcher(None, ta[-1], tb[-1]).ratio() >= 0.85 and len(ta) != len(tb) and (ta[0] == tb[0] or (len(ta[0]) == 1 and tb[0].startswith(ta[0])) or (len(tb[0]) == 1 and ta[0].startswith(tb[0]))):
+                    score, reason = 89, "Middle name added / omitted"
+                else:
+                    ratio = SequenceMatcher(None, na, nb).ratio()
+                    if ratio >= 0.86:
+                        score, reason = int(ratio * 100), f"Similar spelling ({score or int(ratio * 100)}%)"
+
+                if score >= 86:
+                    candidates.append({
+                        "score": score,
+                        "reason": reason,
+                        "a": ma,
+                        "b": mb,
+                    })
+
+    candidates.sort(key=lambda c: (-c["score"], c["a"]["full_name"].lower()))
+    return jsonify({"duplicates": candidates[:80], "total_found": len(candidates)})
+
+
+@app.route("/api/members/merge", methods=["POST"])
+def merge_members():
+    err = require_admin()
+    if err:
+        return err
+    data = request.json or {}
+    try:
+        primary_id = int(data.get("primary_id"))
+        duplicate_id = int(data.get("duplicate_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Valid primary_id and duplicate_id are required"}), 400
+
+    if primary_id == duplicate_id:
+        return jsonify({"error": "Cannot merge a member into themselves"}), 400
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM members WHERE id = ?;", (primary_id,))
+    prim = cursor.fetchone()
+    cursor.execute("SELECT * FROM members WHERE id = ?;", (duplicate_id,))
+    dup = cursor.fetchone()
+    if not prim or not dup:
+        conn.close()
+        return jsonify({"error": "One or both members not found"}), 404
+
+    new_p = int(prim["base_iig_p_points"] or 0) + int(dup["base_iig_p_points"] or 0)
+    new_s = int(prim["base_iig_s_awards"] or 0) + int(dup["base_iig_s_awards"] or 0)
+    new_r = int(prim["base_iig_r_salons"] or 0) + int(dup["base_iig_r_salons"] or 0)
+
+    best_p = prim["awarded_iig_p_level"] if _level_rank(prim["awarded_iig_p_level"]) >= _level_rank(dup["awarded_iig_p_level"]) else dup["awarded_iig_p_level"]
+    best_s = prim["awarded_iig_s_level"] if _level_rank(prim["awarded_iig_s_level"]) >= _level_rank(dup["awarded_iig_s_level"]) else dup["awarded_iig_s_level"]
+    best_r = prim["awarded_iig_r_level"] if _level_rank(prim["awarded_iig_r_level"]) >= _level_rank(dup["awarded_iig_r_level"]) else dup["awarded_iig_r_level"]
+
+    opt_out = 1 if (prim["opt_out_iigs"] or dup["opt_out_iigs"]) else 0
+    last_active = max(prim["last_active_date"] or "", dup["last_active_date"] or "")
+    country = (prim["country"] or "").strip() or (dup["country"] or "").strip()
+    phone = (prim["phone_number"] or "").strip() or (dup["phone_number"] or "").strip()
+    email = (prim["email"] or "").strip() or (dup["email"] or "").strip()
+    portfolio = (prim["portfolio_url"] or "").strip() or (dup["portfolio_url"] or "").strip()
+
+    cursor.execute("""
+    UPDATE members
+    SET base_iig_p_points = ?, base_iig_s_awards = ?, base_iig_r_salons = ?,
+        awarded_iig_p_level = ?, awarded_iig_s_level = ?, awarded_iig_r_level = ?,
+        opt_out_iigs = ?, last_active_date = ?, country = ?, phone_number = ?, email = ?, portfolio_url = ?
+    WHERE id = ?;
+    """, (new_p, new_s, new_r, best_p, best_s, best_r, opt_out, last_active, country, phone, email, portfolio, primary_id))
+
+    # Re-link contest participants safely without violating UNIQUE(salon_id, name)
+    cursor.execute("SELECT * FROM participants WHERE member_id = ? OR LOWER(name) = LOWER(?);", (duplicate_id, dup["full_name"]))
+    for dp in cursor.fetchall():
+        cursor.execute("SELECT * FROM participants WHERE salon_id = ? AND (member_id = ? OR LOWER(name) = LOWER(?));", (dp["salon_id"], primary_id, prim["full_name"]))
+        existing = cursor.fetchone()
+        if existing:
+            merged_acc = 1 if (existing["accepted"] or dp["accepted"]) else 0
+            merged_aw = int(existing["awards_count"] or 0) + int(dp["awards_count"] or 0)
+            det_parts = [x for x in [existing["award_details"], dp["award_details"]] if x]
+            cursor.execute("UPDATE participants SET accepted = ?, awards_count = ?, award_details = ?, member_id = ? WHERE id = ?;",
+                           (merged_acc, merged_aw, " + ".join(det_parts), primary_id, existing["id"]))
+            cursor.execute("DELETE FROM participants WHERE id = ?;", (dp["id"],))
+        else:
+            cursor.execute("UPDATE participants SET member_id = ?, name = ? WHERE id = ?;", (primary_id, prim["full_name"], dp["id"]))
+
+    cursor.execute("UPDATE salons SET chairman_name = ? WHERE LOWER(chairman_name) = LOWER(?);", (prim["full_name"], dup["full_name"]))
+
+    cursor.execute("SELECT id, series, level_label FROM distinction_dispatch WHERE LOWER(member_name) = LOWER(?);", (dup["full_name"],))
+    for drow in cursor.fetchall():
+        cursor.execute("SELECT id FROM distinction_dispatch WHERE LOWER(member_name) = LOWER(?) AND series = ? AND level_label = ?;",
+                       (prim["full_name"], drow["series"], drow["level_label"]))
+        if cursor.fetchone():
+            cursor.execute("DELETE FROM distinction_dispatch WHERE id = ?;", (drow["id"],))
+        else:
+            cursor.execute("UPDATE distinction_dispatch SET member_name = ? WHERE id = ?;", (prim["full_name"], drow["id"]))
+
+    cursor.execute("DELETE FROM members WHERE id = ?;", (duplicate_id,))
+    conn.commit()
+    conn.close()
+
+    return jsonify({
+        "success": True,
+        "message": f"Merged '{dup['full_name']}' into '{prim['full_name']}'!"
+    })
+
+
 @app.route("/api/distinctions/dispatch", methods=["POST"])
 def update_dispatch():
     err = require_admin()
@@ -1545,8 +1735,11 @@ HTML_TEMPLATE = """
               Includes every photographer from both <strong>IIG/p</strong> and <strong>IIG/s</strong> Excel sheets, showing their latest earned &amp; awarded distinctions.
             </p>
           </div>
-          <div class="search-box" style="max-width: 340px;">
-            <input type="text" id="memberSearchInput" placeholder="Type a photographer's name..." oninput="renderMembersTable()">
+          <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+            <button class="btn btn-gold admin-only" onclick="openDuplicatesModal()">🔀 Find &amp; Merge Duplicates</button>
+            <div class="search-box" style="max-width: 340px;">
+              <input type="text" id="memberSearchInput" placeholder="Type a photographer's name..." oninput="renderMembersTable()">
+            </div>
           </div>
         </div>
 
@@ -1901,6 +2094,39 @@ HTML_TEMPLATE = """
         <button class="btn btn-primary" onclick="submitAdminLogin()">Unlock Admin Mode</button>
         <button class="btn btn-secondary" onclick="closeModal('adminLoginModal')">Cancel</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Find & Merge Duplicate Photographers Modal (Admin Only) -->
+  <div class="modal-backdrop" id="duplicatesModal">
+    <div class="modal-box" style="max-width: 820px; max-height: 90vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+        <h3 style="font-size: 1.15rem; font-weight: 700;">🔀 Find &amp; Merge Duplicate Photographers</h3>
+        <button onclick="closeModal('duplicatesModal')" style="background:none;border:none;color:#94a3b8;font-size:1.2rem;cursor:pointer;">✕</button>
+      </div>
+      <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 1rem;">
+        Nothing is merged automatically. Review suggested matches (typos, initials vs. full names, middle names) and confirm which record to keep.
+      </p>
+
+      <div style="background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 12px; padding: 0.9rem; margin-bottom: 1rem;">
+        <div style="font-size: 0.8rem; font-weight: 700; margin-bottom: 0.5rem;">Manual Merge (Pick Any Two Photographers)</div>
+        <div class="modal-grid-2">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Keep Primary (Target):</label>
+            <input type="text" id="manualPrimarySearch" class="form-control" list="membersDatalist" placeholder="Type name to keep...">
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Merge &amp; Remove (Duplicate):</label>
+            <input type="text" id="manualDupSearch" class="form-control" list="membersDatalist" placeholder="Type duplicate name...">
+          </div>
+        </div>
+        <datalist id="membersDatalist"></datalist>
+        <div style="margin-top: 0.65rem;">
+          <button class="btn btn-primary" onclick="runManualMerge()">🔀 Merge Selected Pair</button>
+        </div>
+      </div>
+
+      <div id="duplicatesList"></div>
     </div>
   </div>
 
@@ -2685,6 +2911,73 @@ HTML_TEMPLATE = """
           ` : ''}
         </div>
       `).join('');
+    }
+
+    async function openDuplicatesModal() {
+      document.getElementById('duplicatesModal').style.display = 'flex';
+      const dl = document.getElementById('membersDatalist');
+      if (allMembers.length === 0) await loadMembers();
+      dl.innerHTML = allMembers.map(m => `<option value="${m.full_name} [#${m.id}]"></option>`).join('');
+      await loadDuplicateCandidates();
+    }
+
+    async function loadDuplicateCandidates() {
+      const box = document.getElementById('duplicatesList');
+      box.innerHTML = '<div style="padding:1rem;color:var(--text-muted);">Scanning 3,300+ photographers for typos &amp; initial matches...</div>';
+      const res = await adminFetch('/api/members/duplicates');
+      if (!res.ok) { box.innerHTML = ''; return; }
+      const data = await res.json();
+      const dups = data.duplicates || [];
+      if (dups.length === 0) {
+        box.innerHTML = '<div style="padding:1rem;color:var(--success);font-weight:600;">No duplicate suggestions found!</div>';
+        return;
+      }
+      box.innerHTML = `<div style="font-size:0.82rem;font-weight:700;color:var(--text-muted);margin-bottom:0.6rem;">FOUND ${data.total_found} SUGGESTED PAIRS (SHOWING TOP ${dups.length})</div>` +
+        dups.map((d, idx) => `
+          <div id="dup-card-${idx}" style="border:1px solid var(--border-color);border-radius:12px;padding:0.85rem;margin-bottom:0.75rem;background:var(--bg-card);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.55rem;flex-wrap:wrap;gap:0.4rem;">
+              <span class="badge badge-iig">${d.score}% · ${d.reason}</span>
+              <button class="btn btn-secondary" style="padding:0.2rem 0.55rem;font-size:0.74rem;min-height:28px;" onclick="document.getElementById('dup-card-${idx}').remove()">Ignore</button>
+            </div>
+            <div class="modal-grid-2" style="align-items:stretch;">
+              <div style="background:var(--bg-surface);padding:0.65rem;border-radius:8px;border:1px solid var(--border-color);">
+                <div style="font-weight:700;">${d.a.full_name}</div>
+                <div style="font-size:0.76rem;color:var(--text-muted);margin:0.2rem 0 0.5rem 0;">IIG/p: ${d.a.iig_p_points} (${d.a.awarded_iig_p_level}) · IIG/s: ${d.a.iig_s_awards} (${d.a.awarded_iig_s_level}) · IIG/r: ${d.a.iig_r_salons}</div>
+                <button class="btn btn-primary" style="padding:0.3rem 0.65rem;font-size:0.75rem;min-height:32px;" onclick="confirmAndMerge(${d.a.id}, ${d.b.id}, '${escapeQuotes(d.a.full_name)}', '${escapeQuotes(d.b.full_name)}')">✅ Keep This &amp; Merge Right</button>
+              </div>
+              <div style="background:var(--bg-surface);padding:0.65rem;border-radius:8px;border:1px solid var(--border-color);">
+                <div style="font-weight:700;">${d.b.full_name}</div>
+                <div style="font-size:0.76rem;color:var(--text-muted);margin:0.2rem 0 0.5rem 0;">IIG/p: ${d.b.iig_p_points} (${d.b.awarded_iig_p_level}) · IIG/s: ${d.b.iig_s_awards} (${d.b.awarded_iig_s_level}) · IIG/r: ${d.b.iig_r_salons}</div>
+                <button class="btn btn-primary" style="padding:0.3rem 0.65rem;font-size:0.75rem;min-height:32px;" onclick="confirmAndMerge(${d.b.id}, ${d.a.id}, '${escapeQuotes(d.b.full_name)}', '${escapeQuotes(d.a.full_name)}')">✅ Keep This &amp; Merge Left</button>
+              </div>
+            </div>
+          </div>
+        `).join('');
+    }
+
+    async function confirmAndMerge(primaryId, dupId, primaryName, dupName) {
+      if (!confirm(`Confirm Merge?\\n\\nMerge "${dupName}" INTO "${primaryName}"?\\nAll points, awards, contests, and dispatch records will be combined under "${primaryName}". This cannot be undone.`)) return;
+      const res = await adminFetch('/api/members/merge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ primary_id: primaryId, duplicate_id: dupId })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || 'Merge failed');
+      showToast(data.message);
+      await loadMembers();
+      await loadDuplicateCandidates();
+    }
+
+    async function runManualMerge() {
+      const pVal = document.getElementById('manualPrimarySearch').value;
+      const dVal = document.getElementById('manualDupSearch').value;
+      const pMatch = pVal.match(/\\[#(\\d+)\\]$/);
+      const dMatch = dVal.match(/\\[#(\\d+)\\]$/);
+      if (!pMatch || !dMatch) return alert('Please select both photographers from the dropdown list.');
+      const pid = parseInt(pMatch[1]);
+      const did = parseInt(dMatch[1]);
+      await confirmAndMerge(pid, did, pVal.replace(/\\s*\\[#\\d+\\]$/, ''), dVal.replace(/\\s*\\[#\\d+\\]$/, ''));
     }
 
     function closeModal(id) { document.getElementById(id).style.display = 'none'; }
