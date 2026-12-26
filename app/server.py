@@ -1414,7 +1414,10 @@ HTML_TEMPLATE = """
     .mobile-nav-btn span.ico { font-size: 1.15rem; }
     .mobile-nav-btn.active { color: var(--primary); background: #f0f7f7; font-weight: 700; }
 
+    .modal-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem; }
     @media (max-width: 768px) {
+      .modal-grid-2 { grid-template-columns: 1fr; }
+      .modal-box { max-height: 90vh; overflow-y: auto; padding: 1.15rem; }
       header { padding: 0.65rem 1rem; }
       .nav-tabs { display: none; }
       .mobile-bottom-nav { display: flex; }
@@ -1754,17 +1757,22 @@ HTML_TEMPLATE = """
         <label>Website URL:</label>
         <input type="url" id="newSalonUrl" class="form-control" placeholder="https://...">
       </div>
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem;">
+      <div class="modal-grid-2">
         <div class="form-group">
-          <label>Closing Date:</label>
-          <input type="text" id="newSalonClosing" class="form-control" placeholder="28th December 2026">
+          <label>Closing Date (Calendar):</label>
+          <input type="date" id="newSalonClosing" class="form-control" style="min-height:44px;">
+          <div style="display:flex;gap:0.35rem;margin-top:0.35rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" style="padding:0.2rem 0.5rem;font-size:0.72rem;min-height:28px;" onclick="setClosingOffset(7)">+7d</button>
+            <button type="button" class="btn btn-secondary" style="padding:0.2rem 0.5rem;font-size:0.72rem;min-height:28px;" onclick="setClosingOffset(14)">+14d</button>
+            <button type="button" class="btn btn-secondary" style="padding:0.2rem 0.5rem;font-size:0.72rem;min-height:28px;" onclick="setClosingOffset(30)">+30d</button>
+          </div>
         </div>
         <div class="form-group">
           <label>Discount Threshold:</label>
           <input type="number" id="newSalonThreshold" class="form-control" value="20">
         </div>
       </div>
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem;">
+      <div class="modal-grid-2">
         <div class="form-group">
           <label>Entry Fee:</label>
           <input type="text" id="newSalonFees" class="form-control" placeholder="USD 9 or INR 600">
@@ -1772,6 +1780,16 @@ HTML_TEMPLATE = """
         <div class="form-group">
           <label>Patronage:</label>
           <input type="text" id="newSalonPatronage" class="form-control" value="PSA / IIG">
+        </div>
+      </div>
+      <div class="modal-grid-2">
+        <div class="form-group">
+          <label>PayPal Email:</label>
+          <input type="email" id="newSalonPaypal" class="form-control" placeholder="e.g. email@threedots.in">
+        </div>
+        <div class="form-group">
+          <label>GPay / UPI / Other Payment:</label>
+          <input type="text" id="newSalonUpi" class="form-control" placeholder="e.g. GPay: 8801166930 / Bank">
         </div>
       </div>
       <div class="form-group">
@@ -2526,7 +2544,16 @@ HTML_TEMPLATE = """
       showToast('Copied to clipboard!');
     }
 
-    function openNewSalonModal() { document.getElementById('newSalonModal').style.display = 'flex'; }
+    function setClosingOffset(days) {
+      const d = new Date();
+      d.setDate(d.getDate() + days);
+      document.getElementById('newSalonClosing').value = d.toISOString().split('T')[0];
+    }
+
+    function openNewSalonModal() {
+      if (!document.getElementById('newSalonClosing').value) setClosingOffset(14);
+      document.getElementById('newSalonModal').style.display = 'flex';
+    }
 
     async function submitNewSalon() {
       const name = document.getElementById('newSalonName').value.trim();
@@ -2542,6 +2569,8 @@ HTML_TEMPLATE = """
           threshold: document.getElementById('newSalonThreshold').value,
           fees: document.getElementById('newSalonFees').value.trim(),
           patronage: document.getElementById('newSalonPatronage').value.trim(),
+          paypal: document.getElementById('newSalonPaypal').value.trim(),
+          upi: document.getElementById('newSalonUpi').value.trim(),
           chairman_name: document.getElementById('newSalonChairman').value.trim(),
           is_iig_patronage: document.getElementById('newSalonIsIig').checked,
           is_pinned: document.getElementById('newSalonPinned').checked,
