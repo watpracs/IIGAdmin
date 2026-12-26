@@ -8,12 +8,14 @@ Description: Admin-first platform for managing IIG-patronaged & club-discount co
 
 import os
 import re
+import io
+import csv
 import json
 import shutil
 import sqlite3
 import urllib.parse
 from datetime import datetime, date
-from flask import Flask, request, jsonify, render_template_string, send_from_directory
+from flask import Flask, request, jsonify, render_template_string, send_from_directory, Response
 
 from distinctions import (
     calc_iig_p_level, next_iig_p_target,
@@ -22,6 +24,7 @@ from distinctions import (
 )
 
 app = Flask(__name__)
+ADMIN_PIN = os.environ.get("ADMIN_PIN", "2026")
 BUNDLED_DB_PATH = os.path.join(os.path.dirname(__file__), "iig_salonflow.db")
 if os.environ.get("VERCEL"):
     DB_PATH = "/tmp/iig_salonflow.db"
@@ -36,6 +39,17 @@ def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def is_admin_authenticated() -> bool:
+    pin = request.headers.get("X-Admin-Pin", "").strip()
+    return pin == ADMIN_PIN
+
+
+def require_admin():
+    if not is_admin_authenticated():
+        return jsonify({"error": "Admin login required. Click 'Admin Login' in the top bar."}), 403
+    return None
 
 
 def parse_closing_date(date_str):
@@ -85,6 +99,7 @@ def init_db():
         ("awarded_iig_p_level", "TEXT DEFAULT 'None'"),
         ("awarded_iig_s_level", "TEXT DEFAULT 'None'"),
         ("awarded_iig_r_level", "TEXT DEFAULT 'None'"),
+        ("last_active_date", "TEXT DEFAULT ''"),
     ]:
         if col_name not in member_cols:
             cursor.execute(f"ALTER TABLE members ADD COLUMN {col_name} {col_def};")
@@ -406,6 +421,10 @@ def compute_all_members_summary(conn):
     """)
     live_r = {row["chairman_name"].strip().lower(): row["cnt"] for row in cursor.fetchall()}
 
+    # Recent participation map (from participants table)
+    cursor.execute("SELECT DISTINCT LOWER(name) as lname FROM participants;")
+    active_participant_names = {row["lname"].strip() for row in cursor.fetchall()}
+
     enriched = []
     for m in members:
         key = m["full_name"].strip().lower()
@@ -427,6 +446,18 @@ def compute_all_members_summary(conn):
         aw_s = (m["awarded_iig_s_level"] if "awarded_iig_s_level" in m.keys() else None) or "None"
         aw_r = (m["awarded_iig_r_level"] if "awarded_iig_r_level" in m.keys() else None) or "None"
 
+        last_active_raw = (m["last_active_date"] if "last_active_date" in m.keys() else "") or ""
+        if not last_active_raw:
+            if key in active_participant_names or key in live_r:
+                last_active_raw = date.today().isoformat()
+        days_inactive = 999
+        if last_active_raw:
+            try:
+                days_inactive = (date.today() - datetime.strptime(last_active_raw[:10], "%Y-%m-%d").date()).days
+            except ValueError:
+                days_inactive = 999
+        inactive_over_90 = days_inactive > 90
+
         enriched.append({
             "id": m["id"],
             "full_name": m["full_name"],
@@ -435,6 +466,9 @@ def compute_all_members_summary(conn):
             "phone_number": m["phone_number"] or "",
             "portfolio_url": m["portfolio_url"] or "",
             "opt_out_iigs": opt_out,
+            "last_active_date": last_active_raw,
+            "days_inactive": days_inactive,
+            "inactive_over_90": inactive_over_90,
             "iig_p_points": total_p,
             "iig_p_level": p_lvl,
             "awarded_iig_p_level": aw_p,
@@ -505,8 +539,20 @@ def get_salons():
     return jsonify(salons)
 
 
+@app.route("/api/admin/login", methods=["POST"])
+def admin_login():
+    data = request.json or {}
+    pin = str(data.get("pin", "")).strip()
+    if pin == ADMIN_PIN:
+        return jsonify({"success": True, "message": "Admin mode unlocked!"})
+    return jsonify({"error": "Invalid Admin PIN"}), 401
+
+
 @app.route("/api/salons", methods=["POST"])
 def create_salon():
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     name = data.get("name", "").strip()
     if not name:
@@ -543,6 +589,9 @@ def create_salon():
 
 @app.route("/api/salons/<int:salon_id>/toggle-pin", methods=["POST"])
 def toggle_pin(salon_id):
+    err = require_admin()
+    if err:
+        return err
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("SELECT is_pinned FROM salons WHERE id = ?;", (salon_id,))
@@ -628,8 +677,10 @@ def join_salon(salon_id):
         conn.close()
         return jsonify({"error": "Salon not found"}), 404
 
-    # Auto-register in members database if not already present
-    cursor.execute("INSERT OR IGNORE INTO members (full_name) VALUES (?);", (name,))
+    # Auto-register in members database if not already present and mark active today
+    today_iso = date.today().isoformat()
+    cursor.execute("INSERT OR IGNORE INTO members (full_name, last_active_date) VALUES (?, ?);", (name, today_iso))
+    cursor.execute("UPDATE members SET last_active_date = ? WHERE LOWER(full_name) = LOWER(?);", (today_iso, name))
     cursor.execute("SELECT id FROM members WHERE LOWER(full_name) = LOWER(?);", (name,))
     m_row = cursor.fetchone()
     member_id = m_row["id"] if m_row else None
@@ -656,6 +707,9 @@ def join_salon(salon_id):
 @app.route("/api/salons/<int:salon_id>/import-whatsapp", methods=["POST"])
 def import_whatsapp_roster(salon_id):
     """Parse pasted WhatsApp numbered list and upsert all participants without dropping anyone."""
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     raw_text = data.get("raw_text", "")
     if not raw_text.strip():
@@ -692,8 +746,10 @@ def import_whatsapp_roster(salon_id):
 
     conn = get_db()
     cursor = conn.cursor()
+    today_iso = date.today().isoformat()
     for nm, st in parsed:
-        cursor.execute("INSERT OR IGNORE INTO members (full_name) VALUES (?);", (nm,))
+        cursor.execute("INSERT OR IGNORE INTO members (full_name, last_active_date) VALUES (?, ?);", (nm, today_iso))
+        cursor.execute("UPDATE members SET last_active_date = ? WHERE LOWER(full_name) = LOWER(?);", (today_iso, nm))
         cursor.execute("SELECT id FROM members WHERE LOWER(full_name) = LOWER(?);", (nm,))
         m_row = cursor.fetchone()
         member_id = m_row["id"] if m_row else None
@@ -712,6 +768,9 @@ def import_whatsapp_roster(salon_id):
 @app.route("/api/salons/<int:salon_id>/results", methods=["POST"])
 def save_salon_results(salon_id):
     """Save contest results: Best Club win flag + per-participant accepted/awards."""
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     won_best_club = 1 if data.get("won_best_club") else 0
     results_released = 1 if data.get("results_released", True) else 0
@@ -846,6 +905,9 @@ def get_members():
 
 @app.route("/api/members", methods=["POST"])
 def create_member():
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     full_name = data.get("full_name", "").strip()
     if not full_name:
@@ -931,9 +993,86 @@ def get_distinctions_overview():
     })
 
 
+@app.route("/api/salons/<int:salon_id>/export-club-list", methods=["GET"])
+def export_club_list(salon_id):
+    """One-click CSV export of verified/uploaded participants for Salon Chairmen."""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM salons WHERE id = ?;", (salon_id,))
+    s = cursor.fetchone()
+    if not s:
+        conn.close()
+        return jsonify({"error": "Salon not found"}), 404
+
+    cursor.execute("SELECT * FROM participants WHERE salon_id = ? ORDER BY id ASC;", (salon_id,))
+    rows = cursor.fetchall()
+    conn.close()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["IIG Club Entry List", s["name"]])
+    writer.writerow(["Closing Date", s["closing_date"], "Group Fee", s["fees"] or ""])
+    writer.writerow(["Club Name", "India International Group (IIG)", "Total Entrants", len(rows)])
+    writer.writerow([])
+    writer.writerow(["Sl. No.", "Photographer Name", "Status", "Payment Method", "Accepted", "Awards", "Award Details"])
+    for idx, p in enumerate(rows, 1):
+        writer.writerow([
+            idx,
+            p["name"],
+            p["status"],
+            p["payment_method"] or "",
+            "Yes" if p["accepted"] else "No",
+            p["awards_count"] or 0,
+            p["award_details"] or "",
+        ])
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", s["name"])[:40]
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=IIG_Club_List_{safe_name}.csv"},
+    )
+
+
+@app.route("/api/passport", methods=["GET"])
+def get_passport():
+    """Public My IIG Passport search for any photographer."""
+    q = (request.args.get("q") or "").strip().lower()
+    if not q:
+        return jsonify({"matches": []})
+
+    conn = get_db()
+    members = compute_all_members_summary(conn)
+    matches = [m for m in members if q in m["full_name"].lower()][:15]
+
+    cursor = conn.cursor()
+    for m in matches:
+        cursor.execute("""
+        SELECT series, level_label, dispatch_status, notes
+        FROM distinction_dispatches
+        WHERE LOWER(member_name) LIKE ?
+        ORDER BY id DESC;
+        """, (f"%{m['full_name'].lower()}%",))
+        m["dispatches"] = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+        SELECT s.id, s.name, s.closing_date, s.won_best_club, p.status, p.awards_count, p.award_details
+        FROM participants p
+        JOIN salons s ON p.salon_id = s.id
+        WHERE LOWER(p.name) = LOWER(?)
+        ORDER BY s.id DESC LIMIT 20;
+        """, (m["full_name"],))
+        m["contests"] = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return jsonify({"matches": matches})
+
+
 @app.route("/api/distinctions/award", methods=["POST"])
 def award_distinction():
     """Confer a newly earned distinction to an author & queue Pin/eCertificate dispatch."""
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     member_id = data.get("member_id")
     series = data.get("series", "").strip()
@@ -971,6 +1110,9 @@ def award_distinction():
 @app.route("/api/distinctions/import-iigp", methods=["POST"])
 def import_iigp_csv():
     """Import pasted IIG/p tracker CSV rows (Name,SCORE,...) into members database."""
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     raw_csv = data.get("raw_csv", "")
     if not raw_csv.strip():
@@ -1003,6 +1145,9 @@ def import_iigp_csv():
 
 @app.route("/api/distinctions/dispatch", methods=["POST"])
 def update_dispatch():
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     member_name = data.get("member_name", "").strip()
     series = data.get("series", "IIG/p").strip()
@@ -1031,14 +1176,19 @@ def favicon():
     return send_from_directory(os.path.join(app.root_path, "static"), "iig-logo.png", mimetype="image/png")
 
 
+@app.route("/me")
+def my_passport_page():
+    return render_template_string(HTML_TEMPLATE, focused_salon_id=0, initial_tab="passport")
+
+
 @app.route("/s/<int:salon_id>")
 def salon_deep_link(salon_id):
-    return render_template_string(HTML_TEMPLATE, focused_salon_id=salon_id)
+    return render_template_string(HTML_TEMPLATE, focused_salon_id=salon_id, initial_tab="contests")
 
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_TEMPLATE, focused_salon_id=0)
+    return render_template_string(HTML_TEMPLATE, focused_salon_id=0, initial_tab="contests")
 
 
 # ====================================================================
@@ -1235,6 +1385,64 @@ HTML_TEMPLATE = """
       box-shadow: var(--shadow-md);
     }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 1.25rem; }
+
+    /* Role-Based Admin Controls */
+    .admin-only { display: none !important; }
+    body.is-admin .admin-only { display: inline-flex !important; }
+    body.is-admin div.admin-only { display: flex !important; }
+    body.is-admin tr.admin-only { display: table-row !important; }
+
+    /* Mobile Bottom Nav (Hidden on Desktop) */
+    .mobile-bottom-nav {
+      display: none;
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 90;
+      background: rgba(255, 255, 255, 0.98); backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border-color);
+      box-shadow: 0 -4px 16px rgba(31, 41, 55, 0.08);
+      padding: 0.35rem 0.25rem;
+      justify-content: space-around; align-items: center;
+    }
+    .mobile-nav-btn {
+      background: transparent; border: none; color: var(--text-muted);
+      font-size: 0.68rem; font-weight: 600; cursor: pointer;
+      display: flex; flex-direction: column; align-items: center; gap: 2px;
+      padding: 0.35rem 0.5rem; border-radius: 10px; min-width: 58px; min-height: 46px;
+    }
+    .mobile-nav-btn span.ico { font-size: 1.15rem; }
+    .mobile-nav-btn.active { color: var(--primary); background: #f0f7f7; font-weight: 700; }
+
+    @media (max-width: 768px) {
+      header { padding: 0.65rem 1rem; }
+      .nav-tabs { display: none; }
+      .mobile-bottom-nav { display: flex; }
+      main { padding: 0 0.85rem 5.5rem 0.85rem; margin: 1rem auto; }
+      .salons-grid { grid-template-columns: 1fr; }
+      .grid-3 { grid-template-columns: 1fr; }
+      .btn { min-height: 44px; padding: 0.6rem 0.9rem; font-size: 0.84rem; }
+      .filter-btn { min-height: 38px; padding: 0.45rem 0.8rem; }
+      .panel-card { padding: 1rem; }
+      .spotlight-banner { padding: 1rem; }
+      .toast { bottom: 5rem; right: 1rem; left: 1rem; }
+
+      /* Responsive Card-Stack Tables */
+      table.mobile-cards thead { display: none; }
+      table.mobile-cards, table.mobile-cards tbody, table.mobile-cards tr, table.mobile-cards td {
+        display: block; width: 100%;
+      }
+      table.mobile-cards tr {
+        background: var(--bg-subtle); border: 1px solid var(--border-color);
+        border-radius: 12px; padding: 0.75rem; margin-bottom: 0.75rem;
+      }
+      table.mobile-cards td {
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 0.35rem 0; border-bottom: 1px solid rgba(0,0,0,0.05); text-align: right; gap: 0.5rem;
+      }
+      table.mobile-cards td:last-child { border-bottom: none; }
+      table.mobile-cards td::before {
+        content: attr(data-label); font-weight: 700; font-size: 0.74rem;
+        color: var(--text-muted); text-transform: uppercase; text-align: left;
+      }
+    }
   </style>
 </head>
 <body>
@@ -1251,14 +1459,16 @@ HTML_TEMPLATE = """
 
       <div class="nav-tabs" id="mainNav">
         <button class="nav-btn active" onclick="switchTab('contests', this)">📸 Active Contests</button>
-        <button class="nav-btn" onclick="switchTab('results', this)">🏅 Enter Contest Results</button>
-        <button class="nav-btn" onclick="switchTab('members', this)">👥 All Photographers</button>
-        <button class="nav-btn" onclick="switchTab('distinctions', this)">🎖️ Distinctions &amp; Awards</button>
+        <button class="nav-btn" onclick="switchTab('results', this)">🏅 Contest Results</button>
+        <button class="nav-btn" onclick="switchTab('members', this)">👥 Photographers</button>
+        <button class="nav-btn" onclick="switchTab('distinctions', this)">🎖️ Distinctions</button>
+        <button class="nav-btn" onclick="switchTab('passport', this)">🪪 My Passport</button>
       </div>
 
-      <div style="display: flex; gap: 0.5rem;">
-        <button class="btn btn-primary" onclick="openNewSalonModal()">➕ Add Contest</button>
-        <button class="btn btn-secondary" onclick="openNewMemberModal()">➕ Add Photographer</button>
+      <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center;">
+        <button class="btn btn-primary admin-only" onclick="openNewSalonModal()">➕ Contest</button>
+        <button class="btn btn-secondary admin-only" onclick="openNewMemberModal()">➕ Member</button>
+        <button class="btn btn-gold" id="adminAuthBtn" onclick="toggleAdminAuth()">🔐 Admin Login</button>
       </div>
     </div>
   </header>
@@ -1333,12 +1543,13 @@ HTML_TEMPLATE = """
           <button class="filter-btn active" onclick="setMemberFilter('all', this)">All Photographers</button>
           <button class="filter-btn" onclick="setMemberFilter('has_distinction', this)">🎖️ Has Distinction</button>
           <button class="filter-btn" onclick="setMemberFilter('upgrade', this)">🎉 Ready for Upgrade</button>
+          <button class="filter-btn" onclick="setMemberFilter('inactive_90', this)">⏰ Inactive &gt; 90 Days</button>
           <button class="filter-btn" onclick="setMemberFilter('opted_out', this)">Opted Out of IIG/s (X)</button>
           <span id="memberCountBadge" style="margin-left:auto;font-size:0.8rem;color:var(--text-muted);font-weight:600;align-self:center;"></span>
         </div>
 
         <div style="overflow-x: auto;">
-          <table>
+          <table class="mobile-cards">
             <thead>
               <tr>
                 <th>Photographer</th>
@@ -1418,7 +1629,7 @@ HTML_TEMPLATE = """
         <div class="panel-card">
           <h3 style="font-size: 1.15rem; font-weight: 700; margin-bottom: 0.75rem;">📦 Pin &amp; eCertificate Dispatch Tracker</h3>
           <div style="overflow-x: auto;">
-            <table>
+            <table class="mobile-cards">
               <thead>
                 <tr>
                   <th>Photographer</th>
@@ -1435,7 +1646,31 @@ HTML_TEMPLATE = """
         </div>
       </div>
     </section>
+
+    <!-- TAB 5: MY IIG PASSPORT (/me) -->
+    <section id="tab-passport" style="display: none;">
+      <div class="panel-card" style="max-width: 820px; margin: 0 auto;">
+        <h2 style="font-size: 1.45rem; font-weight: 700; margin-bottom: 0.35rem; color: var(--primary);">🪪 My IIG Passport</h2>
+        <p style="font-size: 0.88rem; color: var(--text-muted); margin-bottom: 1.1rem;">
+          Type your name to view your live <strong>IIG/p</strong>, <strong>IIG/s</strong>, and <strong>IIG/r</strong> distinction progress, Pin &amp; eCertificate parcel status, and recent contests.
+        </p>
+        <div style="display: flex; gap: 0.5rem; margin-bottom: 1.25rem; flex-wrap: wrap;">
+          <input type="text" id="passportSearchInput" class="form-control" style="flex: 1; min-width: 220px;" placeholder="Enter your full name (e.g. Gottfried Catania, Manasi Roy)..." onkeydown="if(event.key==='Enter') searchPassport()">
+          <button class="btn btn-primary" onclick="searchPassport()">🔍 Look Up My Passport</button>
+        </div>
+        <div id="passportResults"></div>
+      </div>
+    </section>
   </main>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="mobile-bottom-nav" id="mobileNav">
+    <button class="mobile-nav-btn active" onclick="switchTab('contests', this, 'contests')"><span class="ico">📸</span><span>Contests</span></button>
+    <button class="mobile-nav-btn" onclick="switchTab('results', this, 'results')"><span class="ico">🏅</span><span>Results</span></button>
+    <button class="mobile-nav-btn" onclick="switchTab('members', this, 'members')"><span class="ico">👥</span><span>People</span></button>
+    <button class="mobile-nav-btn" onclick="switchTab('distinctions', this, 'distinctions')"><span class="ico">🎖️</span><span>Awards</span></button>
+    <button class="mobile-nav-btn" onclick="switchTab('passport', this, 'passport')"><span class="ico">🪪</span><span>Passport</span></button>
+  </nav>
 
   <!-- Join / Add Participant Modal -->
   <div class="modal-backdrop" id="joinModal">
@@ -1621,26 +1856,119 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
+  <!-- Admin Login Modal -->
+  <div class="modal-backdrop" id="adminLoginModal">
+    <div class="modal-box" style="max-width: 400px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem;">
+        <h3 style="font-size: 1.15rem; font-weight: 700;">🔐 IIG Admin Login</h3>
+        <button onclick="closeModal('adminLoginModal')" style="background:none;border:none;color:#94a3b8;font-size:1.2rem;cursor:pointer;">✕</button>
+      </div>
+      <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 1rem;">
+        Enter the Admin PIN to unlock editing contests, saving results, awarding distinctions, and exporting club lists.<br>
+        <span style="font-size: 0.75rem; color: var(--primary);">(Preview PIN: <strong>2026</strong>)</span>
+      </p>
+      <div class="form-group">
+        <label>Admin PIN:</label>
+        <input type="password" id="adminPinInput" class="form-control" placeholder="Enter PIN..." onkeydown="if(event.key==='Enter') submitAdminLogin()">
+      </div>
+      <div style="display: flex; gap: 0.7rem;">
+        <button class="btn btn-primary" onclick="submitAdminLogin()">Unlock Admin Mode</button>
+        <button class="btn btn-secondary" onclick="closeModal('adminLoginModal')">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"><span>✅</span><span id="toastMsg">Saved!</span></div>
 
   <script>
     const FOCUSED_SALON_ID = {{ focused_salon_id }};
+    const INITIAL_TAB = "{{ initial_tab | default('contests') }}";
     let allSalons = [];
     let allMembers = [];
     let currentSalonId = null;
     let currentFilter = 'active';
     let currentResultsSalon = null;
+    let adminPin = sessionStorage.getItem('iig_admin_pin') || '';
+
+    function syncAdminUI() {
+      const unlocked = !!adminPin;
+      document.body.classList.toggle('is-admin', unlocked);
+      const btn = document.getElementById('adminAuthBtn');
+      if (btn) {
+        btn.innerText = unlocked ? '🔓 Admin' : '🔒 Admin Login';
+        btn.style.background = unlocked ? '#dcfce7' : '';
+        btn.style.color = unlocked ? '#15803d' : '';
+      }
+    }
+
+    function toggleAdminAuth() {
+      if (adminPin) {
+        adminPin = '';
+        sessionStorage.removeItem('iig_admin_pin');
+        syncAdminUI();
+        showToast('Logged out of Admin mode');
+      } else {
+        document.getElementById('adminPinInput').value = '';
+        document.getElementById('adminLoginModal').style.display = 'flex';
+        setTimeout(() => document.getElementById('adminPinInput').focus(), 50);
+      }
+    }
+
+    async function submitAdminLogin() {
+      const pin = document.getElementById('adminPinInput').value.trim();
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || 'Invalid PIN');
+      adminPin = pin;
+      sessionStorage.setItem('iig_admin_pin', pin);
+      syncAdminUI();
+      closeModal('adminLoginModal');
+      showToast('Admin mode unlocked!');
+    }
+
+    async function adminFetch(url, options = {}) {
+      const headers = Object.assign({}, options.headers || {});
+      if (adminPin) headers['X-Admin-Pin'] = adminPin;
+      const res = await fetch(url, Object.assign({}, options, { headers }));
+      if (res.status === 401 || res.status === 403) {
+        adminPin = '';
+        sessionStorage.removeItem('iig_admin_pin');
+        syncAdminUI();
+        document.getElementById('adminPinInput').value = '';
+        document.getElementById('adminLoginModal').style.display = 'flex';
+        showToast('Admin PIN required for this action');
+      }
+      return res;
+    }
 
     function switchTab(tab, btn) {
       document.querySelectorAll('#mainNav .nav-btn').forEach(b => b.classList.remove('active'));
-      if (btn) btn.classList.add('active');
+      document.querySelectorAll('#mobileNav .mobile-nav-btn').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('onclick')?.includes(`'${tab}'`));
+      });
+      if (btn) {
+        btn.classList.add('active');
+      } else {
+        document.querySelectorAll('#mainNav .nav-btn').forEach(b => {
+          if (b.getAttribute('onclick')?.includes(`'${tab}'`)) b.classList.add('active');
+        });
+      }
       document.getElementById('focusedView').style.display = 'none';
-      ['contests', 'results', 'members', 'distinctions'].forEach(t => {
-        document.getElementById('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
+      ['contests', 'results', 'members', 'distinctions', 'passport'].forEach(t => {
+        const el = document.getElementById('tab-' + t);
+        if (el) el.style.display = (t === tab) ? 'block' : 'none';
       });
       if (tab === 'results') populateResultsDropdown();
       if (tab === 'members') loadMembers();
       if (tab === 'distinctions') loadDistinctions();
+      if (tab === 'passport') {
+        const inp = document.getElementById('passportSearchInput');
+        if (inp) inp.focus();
+      }
     }
 
     function formatDaysLeft(s) {
@@ -1767,7 +2095,7 @@ HTML_TEMPLATE = """
                 ${s.won_best_club ? '<span class="badge badge-unlocked">🏆 Best Club</span>' : ''}
                 ${daysText ? `<span class="badge badge-closing">${daysText}</span>` : ''}
               </div>
-              <button class="btn btn-secondary" style="padding:0.2rem 0.5rem;font-size:0.7rem;" onclick="togglePin(${s.id})">${s.is_pinned ? '📌 Pinned' : '📌 Pin'}</button>
+              <button class="btn btn-secondary admin-only" style="padding:0.2rem 0.5rem;font-size:0.7rem;" onclick="togglePin(${s.id})">${s.is_pinned ? '📌 Pinned' : '📌 Pin'}</button>
             </div>
             <h3 style="font-size:1.02rem;font-weight:700;margin-bottom:0.35rem;">
               <a href="/s/${s.id}" style="color:inherit;text-decoration:none;">${s.name}</a>
@@ -1786,9 +2114,10 @@ HTML_TEMPLATE = """
           </div>
           <div class="card-actions">
             <button class="btn btn-primary" onclick="openJoinModal(${s.id}, '${escapeQuotes(s.name)}')">➕ Join</button>
-            <button class="btn btn-secondary" onclick="openImportModal(${s.id}, '${escapeQuotes(s.name)}')">📥 Paste WA</button>
+            <button class="btn btn-secondary admin-only" onclick="openImportModal(${s.id}, '${escapeQuotes(s.name)}')">📥 Paste WA</button>
             <button class="btn btn-success" onclick="openWhatsAppModal(${s.id})">🚀 Push WA</button>
-            <button class="btn btn-gold" onclick="jumpToResults(${s.id})">🏅 Results</button>
+            <button class="btn btn-gold admin-only" onclick="jumpToResults(${s.id})">🏅 Results</button>
+            <a href="/api/salons/${s.id}/export-club-list" class="btn btn-secondary admin-only" style="text-decoration:none;">📄 Export CSV</a>
           </div>
         `;
         grid.appendChild(card);
@@ -1835,13 +2164,14 @@ HTML_TEMPLATE = """
             <input type="checkbox" id="resReleased" ${s.results_released ? 'checked' : ''} style="width:16px;height:16px;">
             ✅ Results Officially Released
           </label>
-          <div style="margin-left:auto;display:flex;gap:0.5rem;">
-            <button class="btn btn-primary" onclick="saveResults(${s.id})">💾 Save Results &amp; Update Points</button>
+          <div style="margin-left:auto;display:flex;gap:0.5rem;flex-wrap:wrap;">
+            <a href="/api/salons/${s.id}/export-club-list" class="btn btn-secondary admin-only" style="text-decoration:none;">📄 Export Club List</a>
+            <button class="btn btn-primary admin-only" onclick="saveResults(${s.id})">💾 Save Results &amp; Update Points</button>
             <button class="btn btn-success" onclick="generateCelebrationPost(${s.id})">🎉 Generate Celebration WA Post</button>
           </div>
         </div>
         <div style="overflow-x:auto;">
-          <table>
+          <table class="mobile-cards">
             <thead>
               <tr>
                 <th>#</th>
@@ -1855,9 +2185,9 @@ HTML_TEMPLATE = """
             <tbody>
               ${s.participants.map((p, idx) => `
                 <tr data-pid="${p.id}">
-                  <td>${idx + 1}</td>
-                  <td style="font-weight:600;">${p.name}</td>
-                  <td>
+                  <td data-label="#">${idx + 1}</td>
+                  <td data-label="Photographer" style="font-weight:600;">${p.name}</td>
+                  <td data-label="Entry Status">
                     <select class="form-control res-status" style="padding:0.35rem 0.5rem;font-size:0.78rem;">
                       <option ${p.status === 'Uploaded & Paid' ? 'selected' : ''}>Uploaded &amp; Paid</option>
                       <option ${p.status === 'Uploaded' ? 'selected' : ''}>Uploaded</option>
@@ -1865,9 +2195,9 @@ HTML_TEMPLATE = """
                       <option ${p.status === 'Interested' ? 'selected' : ''}>Interested</option>
                     </select>
                   </td>
-                  <td><input type="checkbox" class="res-accepted" ${p.accepted ? 'checked' : ''} style="width:16px;height:16px;"></td>
-                  <td><input type="number" class="form-control res-awards" value="${p.awards_count || 0}" min="0" style="width:80px;padding:0.35rem 0.5rem;"></td>
-                  <td><input type="text" class="form-control res-details" value="${(p.award_details || '').replace(/"/g, '&quot;')}" placeholder="e.g. Jury Choice + Explorist HM" style="padding:0.35rem 0.5rem;"></td>
+                  <td data-label="Accepted?"><input type="checkbox" class="res-accepted" ${p.accepted ? 'checked' : ''} style="width:16px;height:16px;"></td>
+                  <td data-label="Awards Won"><input type="number" class="form-control res-awards" value="${p.awards_count || 0}" min="0" style="width:80px;padding:0.35rem 0.5rem;"></td>
+                  <td data-label="Award Details"><input type="text" class="form-control res-details" value="${(p.award_details || '').replace(/"/g, '&quot;')}" placeholder="e.g. Jury Choice + Explorist HM" style="padding:0.35rem 0.5rem;"></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -1889,7 +2219,7 @@ HTML_TEMPLATE = """
         });
       });
 
-      const res = await fetch(`/api/salons/${salonId}/results`, {
+      const res = await adminFetch(`/api/salons/${salonId}/results`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1946,6 +2276,7 @@ HTML_TEMPLATE = """
                  (m.iig_s_level !== 'None' && m.iig_s_level !== 'Opted Out' && m.iig_s_level !== m.awarded_iig_s_level);
         }
         if (currentMemberFilter === 'opted_out') return m.opt_out_iigs;
+        if (currentMemberFilter === 'inactive_90') return m.inactive_over_90;
         return true;
       });
 
@@ -1957,16 +2288,17 @@ HTML_TEMPLATE = """
         const pBadge = m.iig_p_level !== 'None' ? `<span class="badge badge-iig">${m.iig_p_level}</span>` : `<span style="color:var(--text-muted);">-</span>`;
         const sBadge = (m.iig_s_level !== 'None' && m.iig_s_level !== 'Opted Out') ? `<span class="badge badge-unlocked">${m.iig_s_level}</span>` : `<span style="color:var(--text-muted);">${m.opt_out_iigs ? 'Opted Out' : '-'}</span>`;
         const rBadge = m.iig_r_level !== 'None' ? `<span class="badge badge-closing">${m.iig_r_level}</span>` : `<span style="color:var(--text-muted);">-</span>`;
+        const inactiveBadge = m.inactive_over_90 ? ` <span class="badge badge-closing">Inactive (${m.days_inactive}d)</span>` : '';
 
         tr.innerHTML = `
-          <td>
+          <td data-label="Photographer">
             <div style="font-weight:700;">${m.full_name}</div>
             ${m.portfolio_url ? `<a href="${m.portfolio_url}" target="_blank" style="font-size:0.74rem;color:var(--primary);text-decoration:none;">🌐 Portfolio ↗</a>` : ''}
           </td>
-          <td>${pBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_p_points} pts (Awarded: ${m.awarded_iig_p_level})</span></td>
-          <td>${sBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_s_awards} aw (Awarded: ${m.awarded_iig_s_level})</span></td>
-          <td>${rBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_r_salons} salons (Awarded: ${m.awarded_iig_r_level})</span></td>
-          <td>${m.opt_out_iigs ? '<span class="badge badge-pinned">Opted Out (X)</span>' : '<span class="badge badge-unlocked">Active</span>'}</td>
+          <td data-label="IIG/p">${pBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_p_points} pts (Awarded: ${m.awarded_iig_p_level})</span></td>
+          <td data-label="IIG/s">${sBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_s_awards} aw (Awarded: ${m.awarded_iig_s_level})</span></td>
+          <td data-label="IIG/r">${rBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_r_salons} salons (Awarded: ${m.awarded_iig_r_level})</span></td>
+          <td data-label="Status">${m.opt_out_iigs ? '<span class="badge badge-pinned">Opted Out (X)</span>' : '<span class="badge badge-unlocked">Active</span>'}${inactiveBadge}</td>
         `;
         tbody.appendChild(tr);
       });
@@ -1995,13 +2327,13 @@ HTML_TEMPLATE = """
       } else {
         readyBody.innerHTML = lastReadyToAward.map(r => `
           <tr>
-            <td style="font-weight:700;">${r.full_name}</td>
-            <td><strong>${r.series}</strong></td>
-            <td style="color:var(--text-muted);">${r.awarded_level}</td>
-            <td><span class="badge badge-unlocked">${r.earned_level}</span></td>
-            <td>${r.metric}</td>
-            <td>
-              <button class="btn btn-gold" style="padding:0.28rem 0.65rem;font-size:0.75rem;"
+            <td data-label="Photographer" style="font-weight:700;">${r.full_name}</td>
+            <td data-label="Series"><strong>${r.series}</strong></td>
+            <td data-label="Awarded" style="color:var(--text-muted);">${r.awarded_level}</td>
+            <td data-label="Earned"><span class="badge badge-unlocked">${r.earned_level}</span></td>
+            <td data-label="Progress">${r.metric}</td>
+            <td data-label="Action">
+              <button class="btn btn-gold admin-only" style="padding:0.28rem 0.65rem;font-size:0.75rem;"
                 onclick="awardDistinction(${r.member_id}, '${escapeQuotes(r.series)}', '${escapeQuotes(r.earned_level)}')">
                 🏅 Award ${r.earned_level}
               </button>
@@ -2031,13 +2363,13 @@ HTML_TEMPLATE = """
 
       document.getElementById('dispatchTableBody').innerHTML = data.dispatches.map(d => `
         <tr>
-          <td style="font-weight:700;">${d.member_name}</td>
-          <td>${d.series}</td>
-          <td><span class="badge badge-iig">${d.level_label}</span></td>
-          <td><span class="badge ${d.dispatch_status === 'Sent' ? 'badge-unlocked' : 'badge-pinned'}">${d.dispatch_status}</span></td>
-          <td style="color:var(--text-muted);">${d.notes || ''}</td>
-          <td>
-            <button class="btn btn-secondary" style="padding:0.25rem 0.55rem;font-size:0.72rem;"
+          <td data-label="Photographer" style="font-weight:700;">${d.member_name}</td>
+          <td data-label="Series">${d.series}</td>
+          <td data-label="Level"><span class="badge badge-iig">${d.level_label}</span></td>
+          <td data-label="Status"><span class="badge ${d.dispatch_status === 'Sent' ? 'badge-unlocked' : 'badge-pinned'}">${d.dispatch_status}</span></td>
+          <td data-label="Notes" style="color:var(--text-muted);">${d.notes || ''}</td>
+          <td data-label="Action">
+            <button class="btn btn-secondary admin-only" style="padding:0.25rem 0.55rem;font-size:0.72rem;"
               onclick="markDispatchSent('${escapeQuotes(d.member_name)}','${escapeQuotes(d.series)}','${escapeQuotes(d.level_label)}')">
               Mark Sent
             </button>
@@ -2047,7 +2379,7 @@ HTML_TEMPLATE = """
     }
 
     async function markDispatchSent(member_name, series, level_label) {
-      const res = await fetch('/api/distinctions/dispatch', {
+      const res = await adminFetch('/api/distinctions/dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ member_name, series, level_label, dispatch_status: 'Sent', notes: 'Pin & eCertificate dispatched' })
@@ -2057,7 +2389,7 @@ HTML_TEMPLATE = """
     }
 
     async function awardDistinction(member_id, series, level_label) {
-      const res = await fetch('/api/distinctions/award', {
+      const res = await adminFetch('/api/distinctions/award', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ member_id, series, level_label })
@@ -2073,7 +2405,7 @@ HTML_TEMPLATE = """
 
     async function submitImportIigp() {
       const raw_csv = document.getElementById('importIigpCsvText').value;
-      const res = await fetch('/api/distinctions/import-iigp', {
+      const res = await adminFetch('/api/distinctions/import-iigp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ raw_csv })
@@ -2100,7 +2432,7 @@ HTML_TEMPLATE = """
     function escapeQuotes(str) { return (str || '').replace(/'/g, "\\'"); }
 
     async function togglePin(id) {
-      const res = await fetch(`/api/salons/${id}/toggle-pin`, { method: 'POST' });
+      const res = await adminFetch(`/api/salons/${id}/toggle-pin`, { method: 'POST' });
       const data = await res.json();
       if (data.success) { showToast(data.is_pinned ? 'Pinned to Active Spotlight' : 'Unpinned'); loadSalons(); }
     }
@@ -2139,7 +2471,7 @@ HTML_TEMPLATE = """
 
     async function submitWhatsAppImport() {
       const raw_text = document.getElementById('importRawText').value;
-      const res = await fetch(`/api/salons/${currentSalonId}/import-whatsapp`, {
+      const res = await adminFetch(`/api/salons/${currentSalonId}/import-whatsapp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ raw_text })
@@ -2170,7 +2502,7 @@ HTML_TEMPLATE = """
       const name = document.getElementById('newSalonName').value.trim();
       const closing_date = document.getElementById('newSalonClosing').value.trim();
       if (!name || !closing_date) return alert('Name and Closing Date are required');
-      const res = await fetch('/api/salons', {
+      const res = await adminFetch('/api/salons', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2194,7 +2526,7 @@ HTML_TEMPLATE = """
     async function submitNewMember() {
       const full_name = document.getElementById('newMemName').value.trim();
       if (!full_name) return alert('Full Name is required');
-      const res = await fetch('/api/members', {
+      const res = await adminFetch('/api/members', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2211,6 +2543,77 @@ HTML_TEMPLATE = """
       if (data.success) { showToast(data.message); closeModal('newMemberModal'); loadMembers(); }
     }
 
+    async function searchPassport() {
+      const q = (document.getElementById('passportSearchInput').value || '').trim();
+      const box = document.getElementById('passportResults');
+      if (q.length < 2) {
+        box.innerHTML = `<div class="panel-card" style="text-align:center;color:var(--text-muted);padding:2rem;">Type at least 2 letters of your name to view your IIG Passport.</div>`;
+        return;
+      }
+      const res = await fetch(`/api/passport?q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      const matches = data.matches || [];
+      if (matches.length === 0) {
+        box.innerHTML = `<div class="panel-card" style="text-align:center;color:var(--text-muted);padding:2rem;">No photographer found matching "${q}".</div>`;
+        return;
+      }
+      box.innerHTML = matches.map(m => `
+        <div class="panel-card" style="margin-bottom:1.25rem;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;">
+            <div>
+              <h2 style="font-size:1.35rem;font-weight:800;">${m.full_name}</h2>
+              <div style="font-size:0.84rem;color:var(--text-muted);">
+                ${m.country || 'IIG Member'}
+                ${m.portfolio_url ? ` · <a href="${m.portfolio_url}" target="_blank" style="color:var(--primary);">🌐 Portfolio ↗</a>` : ''}
+              </div>
+            </div>
+            ${m.opt_out_iigs ? '<span class="badge badge-pinned">IIG/s Opted Out</span>' : '<span class="badge badge-unlocked">Active IIG Member</span>'}
+          </div>
+
+          <div class="distinctions-grid" style="margin-bottom:1rem;">
+            <div style="background:var(--bg-surface);border:1px solid var(--border-color);border-radius:12px;padding:0.9rem;">
+              <div style="font-size:0.78rem;font-weight:700;color:var(--gold);">🌟 IIG/p (Participation)</div>
+              <div style="font-size:1.25rem;font-weight:800;margin:0.25rem 0;">${m.iig_p_level} <span style="font-size:0.85rem;color:var(--text-muted);">(${m.iig_p_points} pts)</span></div>
+              <div style="font-size:0.78rem;color:var(--text-muted);">Awarded: ${m.awarded_iig_p_level} · Next: ${m.iig_p_next} (${m.iig_p_needed} pts to go)</div>
+            </div>
+            <div style="background:var(--bg-surface);border:1px solid var(--border-color);border-radius:12px;padding:0.9rem;">
+              <div style="font-size:0.78rem;font-weight:700;color:var(--success);">🏆 IIG/s (Awards)</div>
+              <div style="font-size:1.25rem;font-weight:800;margin:0.25rem 0;">${m.iig_s_level} <span style="font-size:0.85rem;color:var(--text-muted);">(${m.iig_s_awards} awards)</span></div>
+              <div style="font-size:0.78rem;color:var(--text-muted);">Awarded: ${m.awarded_iig_s_level} · ${m.opt_out_iigs ? 'Opted Out' : `Next: ${m.iig_s_next} (${m.iig_s_needed} awards to go)`}</div>
+            </div>
+            <div style="background:var(--bg-surface);border:1px solid var(--border-color);border-radius:12px;padding:0.9rem;">
+              <div style="font-size:0.78rem;font-weight:700;color:#0369a1;">🏛️ IIG/r (Chairman)</div>
+              <div style="font-size:1.25rem;font-weight:800;margin:0.25rem 0;">${m.iig_r_level} <span style="font-size:0.85rem;color:var(--text-muted);">(${m.iig_r_salons} salons)</span></div>
+              <div style="font-size:0.78rem;color:var(--text-muted);">Awarded: ${m.awarded_iig_r_level} · Next: ${m.iig_r_next} (${m.iig_r_needed} salons to go)</div>
+            </div>
+          </div>
+
+          ${(m.dispatches && m.dispatches.length > 0) ? `
+            <div style="margin-bottom:1rem;">
+              <div style="font-size:0.8rem;font-weight:700;color:var(--text-muted);margin-bottom:0.4rem;">📦 PIN &amp; CERTIFICATE DISPATCH</div>
+              <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                ${m.dispatches.map(d => `<span class="badge ${d.dispatch_status === 'Sent' ? 'badge-unlocked' : 'badge-pinned'}">${d.series} ${d.level_label}: ${d.dispatch_status}</span>`).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${(m.contests && m.contests.length > 0) ? `
+            <div>
+              <div style="font-size:0.8rem;font-weight:700;color:var(--text-muted);margin-bottom:0.4rem;">📸 RECENT CONTESTS ENTERED (${m.contests.length})</div>
+              <div class="roster-list">
+                ${m.contests.map(c => `
+                  <div class="roster-item">
+                    <span><a href="/s/${c.id}" style="color:inherit;text-decoration:none;font-weight:600;">${c.name}</a> ${c.won_best_club ? '🏆' : ''}</span>
+                    <span style="font-size:0.78rem;color:var(--text-muted);">${c.status}${c.awards_count > 0 ? ` · 🏅 ${c.awards_count}` : ''}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `).join('');
+    }
+
     function closeModal(id) { document.getElementById(id).style.display = 'none'; }
     function showToast(msg) {
       const t = document.getElementById('toast');
@@ -2219,6 +2622,10 @@ HTML_TEMPLATE = """
       setTimeout(() => t.style.display = 'none', 3000);
     }
 
+    syncAdminUI();
+    if (INITIAL_TAB === 'passport') {
+      switchTab('passport');
+    }
     loadSalons();
   </script>
 </body>
