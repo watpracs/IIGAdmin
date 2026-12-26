@@ -662,6 +662,9 @@ def get_salon_details(salon_id):
 
 @app.route("/api/salons/<int:salon_id>/join", methods=["POST"])
 def join_salon(salon_id):
+    err = require_admin()
+    if err:
+        return err
     data = request.json or {}
     name = data.get("name", "").strip()
     status = data.get("status", "Uploaded & Paid").strip()
@@ -1583,8 +1586,8 @@ HTML_TEMPLATE = """
               </p>
             </div>
             <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-              <button class="btn btn-primary" onclick="openImportIigpModal()">📥 Import IIG/p Spreadsheet</button>
-              <button class="btn btn-success" onclick="copyNewDistinctionsWA()">🚀 Copy Congratulation WA Post</button>
+              <button class="btn btn-primary admin-only" onclick="openImportIigpModal()">📥 Import IIG/p Spreadsheet</button>
+              <button class="btn btn-success admin-only" onclick="copyNewDistinctionsWA()"><svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" style="flex-shrink:0;"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2 22l5.25-1.38c1.45.79 3.08 1.21 4.79 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm5.82 14.01c-.25.7-1.44 1.34-2.01 1.41-.51.07-1.15.1-1.85-.12-.43-.14-.98-.32-1.69-.63-2.98-1.29-4.92-4.29-5.07-4.49-.15-.2-1.21-1.61-1.21-3.07 0-1.46.77-2.18 1.04-2.48.27-.3.59-.38.79-.38.2 0 .4 0 .57.01.18.01.43-.07.67.51.25.6.85 2.07.92 2.22.07.15.12.33.02.53-.1.2-.15.33-.3.5-.15.17-.31.38-.45.51-.15.15-.3.31-.13.61.17.3.76 1.25 1.63 2.03 1.12 1 2.06 1.31 2.36 1.46.3.15.47.12.65-.08.18-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.72.81 2.01.96.3.15.5.22.57.35.07.13.07.75-.18 1.45z"/></svg> Congratulation WA Post</button>
             </div>
           </div>
           <div style="overflow-x: auto;">
@@ -1655,8 +1658,8 @@ HTML_TEMPLATE = """
           Type your name to view your live <strong>IIG/p</strong>, <strong>IIG/s</strong>, and <strong>IIG/r</strong> distinction progress, Pin &amp; eCertificate parcel status, and recent contests.
         </p>
         <div style="display: flex; gap: 0.5rem; margin-bottom: 1.25rem; flex-wrap: wrap;">
-          <input type="text" id="passportSearchInput" class="form-control" style="flex: 1; min-width: 220px;" placeholder="Enter your full name (e.g. Gottfried Catania, Manasi Roy)..." onkeydown="if(event.key==='Enter') searchPassport()">
-          <button class="btn btn-primary" onclick="searchPassport()">🔍 Look Up My Passport</button>
+          <input type="text" id="passportSearchInput" class="form-control" style="flex: 1; min-width: 220px;" placeholder="Start typing your full name (e.g. Gottfried Catania, Manasi Roy)..." oninput="debouncedPassportSearch()" onkeydown="if(event.key==='Enter') searchPassport()">
+          <button class="btn btn-primary" onclick="searchPassport()">🔍 Look Up</button>
         </div>
         <div id="passportResults"></div>
       </div>
@@ -1889,6 +1892,7 @@ HTML_TEMPLATE = """
     let currentFilter = 'active';
     let currentResultsSalon = null;
     let adminPin = sessionStorage.getItem('iig_admin_pin') || '';
+    const WA_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" style="flex-shrink:0;"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2 22l5.25-1.38c1.45.79 3.08 1.21 4.79 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm5.82 14.01c-.25.7-1.44 1.34-2.01 1.41-.51.07-1.15.1-1.85-.12-.43-.14-.98-.32-1.69-.63-2.98-1.29-4.92-4.29-5.07-4.49-.15-.2-1.21-1.61-1.21-3.07 0-1.46.77-2.18 1.04-2.48.27-.3.59-.38.79-.38.2 0 .4 0 .57.01.18.01.43-.07.67.51.25.6.85 2.07.92 2.22.07.15.12.33.02.53-.1.2-.15.33-.3.5-.15.17-.31.38-.45.51-.15.15-.3.31-.13.61.17.3.76 1.25 1.63 2.03 1.12 1 2.06 1.31 2.36 1.46.3.15.47.12.65-.08.18-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.72.81 2.01.96.3.15.5.22.57.35.07.13.07.75-.18 1.45z"/></svg>';
 
     function syncAdminUI() {
       const unlocked = !!adminPin;
@@ -1898,6 +1902,10 @@ HTML_TEMPLATE = """
         btn.innerText = unlocked ? '🔓 Admin' : '🔒 Admin Login';
         btn.style.background = unlocked ? '#dcfce7' : '';
         btn.style.color = unlocked ? '#15803d' : '';
+      }
+      const resTab = document.getElementById('tab-results');
+      if (resTab && resTab.style.display === 'block' && currentResultsSalon) {
+        loadSalonResultsEditor();
       }
     }
 
@@ -2027,9 +2035,9 @@ HTML_TEMPLATE = """
             <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${percent}%;"></div></div>
           </div>
           <div style="display:flex;gap:0.6rem;flex-wrap:wrap;margin-bottom:1.25rem;">
-            <button class="btn btn-primary" onclick="openJoinModal(${s.id}, '${escapeQuotes(s.name)}')">➕ Add / Update Member</button>
-            <button class="btn btn-secondary" onclick="openImportModal(${s.id}, '${escapeQuotes(s.name)}')">📥 Paste WhatsApp List</button>
-            <button class="btn btn-success" onclick="openWhatsAppModal(${s.id})">🚀 Push to WhatsApp</button>
+            <button class="btn btn-primary admin-only" onclick="openJoinModal(${s.id}, '${escapeQuotes(s.name)}')">➕ Add / Update Member</button>
+            <button class="btn btn-secondary admin-only" onclick="openImportModal(${s.id}, '${escapeQuotes(s.name)}')">📥 Paste WhatsApp List</button>
+            <button class="btn btn-success admin-only" onclick="openWhatsAppModal(${s.id})">${WA_ICON} Push to WhatsApp</button>
           </div>
           <div style="font-size:0.82rem;font-weight:700;color:var(--text-muted);">REGISTERED PHOTOGRAPHERS (${count})</div>
           <div class="roster-list">
@@ -2113,10 +2121,10 @@ HTML_TEMPLATE = """
             </div>
           </div>
           <div class="card-actions">
-            <button class="btn btn-primary" onclick="openJoinModal(${s.id}, '${escapeQuotes(s.name)}')">➕ Join</button>
+            <button class="btn btn-primary admin-only" onclick="openJoinModal(${s.id}, '${escapeQuotes(s.name)}')">➕ Add Entrant</button>
             <button class="btn btn-secondary admin-only" onclick="openImportModal(${s.id}, '${escapeQuotes(s.name)}')">📥 Paste WA</button>
-            <button class="btn btn-success" onclick="openWhatsAppModal(${s.id})">🚀 Push WA</button>
-            <button class="btn btn-gold admin-only" onclick="jumpToResults(${s.id})">🏅 Results</button>
+            <button class="btn btn-success admin-only" onclick="openWhatsAppModal(${s.id})">${WA_ICON} WhatsApp</button>
+            <button class="btn btn-gold ${(s.results_released || s.won_best_club) ? '' : 'admin-only'}" onclick="jumpToResults(${s.id})">🏅 ${(s.results_released || s.won_best_club) ? 'View Results' : 'Results'}</button>
             <a href="/api/salons/${s.id}/export-club-list" class="btn btn-secondary admin-only" style="text-decoration:none;">📄 Export CSV</a>
           </div>
         `;
@@ -2154,21 +2162,30 @@ HTML_TEMPLATE = """
       const s = currentResultsSalon;
 
       const body = document.getElementById('resultsEditorBody');
+      const isAdmin = !!adminPin;
       body.innerHTML = `
         <div style="display:flex;gap:1.25rem;align-items:center;flex-wrap:wrap;background:var(--bg-surface);padding:1rem;border-radius:12px;margin-bottom:1rem;border:1px solid var(--border-color);">
-          <label style="display:flex;align-items:center;gap:0.5rem;font-weight:700;color:var(--gold);cursor:pointer;">
-            <input type="checkbox" id="resWonBestClub" ${s.won_best_club ? 'checked' : ''} style="width:18px;height:18px;">
-            🏆 IIG Won Best Club / Group Award (+1 IIG/p to all participants)
-          </label>
-          <label style="display:flex;align-items:center;gap:0.5rem;font-weight:600;cursor:pointer;">
-            <input type="checkbox" id="resReleased" ${s.results_released ? 'checked' : ''} style="width:16px;height:16px;">
-            ✅ Results Officially Released
-          </label>
-          <div style="margin-left:auto;display:flex;gap:0.5rem;flex-wrap:wrap;">
-            <a href="/api/salons/${s.id}/export-club-list" class="btn btn-secondary admin-only" style="text-decoration:none;">📄 Export Club List</a>
-            <button class="btn btn-primary admin-only" onclick="saveResults(${s.id})">💾 Save Results &amp; Update Points</button>
-            <button class="btn btn-success" onclick="generateCelebrationPost(${s.id})">🎉 Generate Celebration WA Post</button>
-          </div>
+          ${isAdmin ? `
+            <label style="display:flex;align-items:center;gap:0.5rem;font-weight:700;color:var(--gold);cursor:pointer;">
+              <input type="checkbox" id="resWonBestClub" ${s.won_best_club ? 'checked' : ''} style="width:18px;height:18px;">
+              🏆 IIG Won Best Club / Group Award (+1 IIG/p to all participants)
+            </label>
+            <label style="display:flex;align-items:center;gap:0.5rem;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="resReleased" ${s.results_released ? 'checked' : ''} style="width:16px;height:16px;">
+              ✅ Results Officially Released
+            </label>
+            <div style="margin-left:auto;display:flex;gap:0.5rem;flex-wrap:wrap;">
+              <a href="/api/salons/${s.id}/export-club-list" class="btn btn-secondary" style="text-decoration:none;">📄 Export Club List</a>
+              <button class="btn btn-primary" onclick="saveResults(${s.id})">💾 Save Results &amp; Update Points</button>
+              <button class="btn btn-success" onclick="generateCelebrationPost(${s.id})">${WA_ICON} Celebration WA Post</button>
+            </div>
+          ` : `
+            <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:center;">
+              ${s.won_best_club ? '<span class="badge badge-unlocked">🏆 IIG Won Best Club Award (+1 IIG/p)</span>' : ''}
+              ${s.results_released ? '<span class="badge badge-iig">✅ Results Officially Released</span>' : '<span class="badge badge-closing">⏳ Results Pending</span>'}
+              <span style="font-size:0.84rem;color:var(--text-muted);">Viewing read-only results (${s.participants.length} entrants)</span>
+            </div>
+          `}
         </div>
         <div style="overflow-x:auto;">
           <table class="mobile-cards">
@@ -2188,16 +2205,18 @@ HTML_TEMPLATE = """
                   <td data-label="#">${idx + 1}</td>
                   <td data-label="Photographer" style="font-weight:600;">${p.name}</td>
                   <td data-label="Entry Status">
-                    <select class="form-control res-status" style="padding:0.35rem 0.5rem;font-size:0.78rem;">
-                      <option ${p.status === 'Uploaded & Paid' ? 'selected' : ''}>Uploaded &amp; Paid</option>
-                      <option ${p.status === 'Uploaded' ? 'selected' : ''}>Uploaded</option>
-                      <option ${p.status === 'Paid' ? 'selected' : ''}>Paid</option>
-                      <option ${p.status === 'Interested' ? 'selected' : ''}>Interested</option>
-                    </select>
+                    ${isAdmin ? `
+                      <select class="form-control res-status" style="padding:0.35rem 0.5rem;font-size:0.78rem;">
+                        <option ${p.status === 'Uploaded & Paid' ? 'selected' : ''}>Uploaded &amp; Paid</option>
+                        <option ${p.status === 'Uploaded' ? 'selected' : ''}>Uploaded</option>
+                        <option ${p.status === 'Paid' ? 'selected' : ''}>Paid</option>
+                        <option ${p.status === 'Interested' ? 'selected' : ''}>Interested</option>
+                      </select>
+                    ` : `<span style="font-size:0.84rem;color:var(--text-muted);">${p.status}</span>`}
                   </td>
-                  <td data-label="Accepted?"><input type="checkbox" class="res-accepted" ${p.accepted ? 'checked' : ''} style="width:16px;height:16px;"></td>
-                  <td data-label="Awards Won"><input type="number" class="form-control res-awards" value="${p.awards_count || 0}" min="0" style="width:80px;padding:0.35rem 0.5rem;"></td>
-                  <td data-label="Award Details"><input type="text" class="form-control res-details" value="${(p.award_details || '').replace(/"/g, '&quot;')}" placeholder="e.g. Jury Choice + Explorist HM" style="padding:0.35rem 0.5rem;"></td>
+                  <td data-label="Accepted?">${isAdmin ? `<input type="checkbox" class="res-accepted" ${p.accepted ? 'checked' : ''} style="width:16px;height:16px;">` : (p.accepted ? '<span class="badge badge-unlocked">✅ Accepted</span>' : '<span style="color:var(--text-muted);">—</span>')}</td>
+                  <td data-label="Awards Won">${isAdmin ? `<input type="number" class="form-control res-awards" value="${p.awards_count || 0}" min="0" style="width:80px;padding:0.35rem 0.5rem;">` : (p.awards_count > 0 ? `<strong style="color:var(--gold);">🏅 ${p.awards_count}</strong>` : '<span style="color:var(--text-muted);">0</span>')}</td>
+                  <td data-label="Award Details">${isAdmin ? `<input type="text" class="form-control res-details" value="${(p.award_details || '').replace(/"/g, '&quot;')}" placeholder="e.g. Jury Choice + Explorist HM" style="padding:0.35rem 0.5rem;">` : `<span style="font-size:0.84rem;">${p.award_details || '—'}</span>`}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -2280,6 +2299,13 @@ HTML_TEMPLATE = """
         return true;
       });
 
+      matches.sort((a, b) => {
+        const rank = (m) => m.opt_out_iigs ? 2 : (m.inactive_over_90 ? 1 : 0);
+        const rDiff = rank(a) - rank(b);
+        if (rDiff !== 0) return rDiff;
+        return (a.full_name || '').localeCompare(b.full_name || '');
+      });
+
       const shown = matches.slice(0, 120);
       document.getElementById('memberCountBadge').innerText = `Showing ${shown.length} of ${matches.length} photographers`;
 
@@ -2288,7 +2314,11 @@ HTML_TEMPLATE = """
         const pBadge = m.iig_p_level !== 'None' ? `<span class="badge badge-iig">${m.iig_p_level}</span>` : `<span style="color:var(--text-muted);">-</span>`;
         const sBadge = (m.iig_s_level !== 'None' && m.iig_s_level !== 'Opted Out') ? `<span class="badge badge-unlocked">${m.iig_s_level}</span>` : `<span style="color:var(--text-muted);">${m.opt_out_iigs ? 'Opted Out' : '-'}</span>`;
         const rBadge = m.iig_r_level !== 'None' ? `<span class="badge badge-closing">${m.iig_r_level}</span>` : `<span style="color:var(--text-muted);">-</span>`;
-        const inactiveBadge = m.inactive_over_90 ? ` <span class="badge badge-closing">Inactive (${m.days_inactive}d)</span>` : '';
+        const statusBadge = m.opt_out_iigs
+          ? '<span class="badge badge-pinned">Opted Out (X)</span>'
+          : (m.inactive_over_90
+            ? `<span class="badge badge-closing">Inactive (${m.days_inactive}d)</span>`
+            : '<span class="badge badge-unlocked">Active</span>');
 
         tr.innerHTML = `
           <td data-label="Photographer">
@@ -2298,7 +2328,7 @@ HTML_TEMPLATE = """
           <td data-label="IIG/p">${pBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_p_points} pts (Awarded: ${m.awarded_iig_p_level})</span></td>
           <td data-label="IIG/s">${sBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_s_awards} aw (Awarded: ${m.awarded_iig_s_level})</span></td>
           <td data-label="IIG/r">${rBadge} <span style="color:var(--text-muted);font-size:0.78rem;">${m.iig_r_salons} salons (Awarded: ${m.awarded_iig_r_level})</span></td>
-          <td data-label="Status">${m.opt_out_iigs ? '<span class="badge badge-pinned">Opted Out (X)</span>' : '<span class="badge badge-unlocked">Active</span>'}${inactiveBadge}</td>
+          <td data-label="Status">${statusBadge}</td>
         `;
         tbody.appendChild(tr);
       });
@@ -2448,7 +2478,7 @@ HTML_TEMPLATE = """
       const name = document.getElementById('joinName').value.trim();
       const status = document.getElementById('joinStatus').value;
       if (!name) return alert('Enter photographer name');
-      const res = await fetch(`/api/salons/${currentSalonId}/join`, {
+      const res = await adminFetch(`/api/salons/${currentSalonId}/join`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, status })
@@ -2541,6 +2571,12 @@ HTML_TEMPLATE = """
       });
       const data = await res.json();
       if (data.success) { showToast(data.message); closeModal('newMemberModal'); loadMembers(); }
+    }
+
+    let passportTimer = null;
+    function debouncedPassportSearch() {
+      clearTimeout(passportTimer);
+      passportTimer = setTimeout(() => searchPassport(), 160);
     }
 
     async function searchPassport() {
