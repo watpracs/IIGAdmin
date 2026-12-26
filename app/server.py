@@ -829,14 +829,19 @@ def get_celebration_post(salon_id):
     conn.close()
 
     total_awards = sum(int(p["awards_count"] or 0) for p in participants)
+    patronage_str = (s["patronage"] or "").strip()
     lines = [
-        "Time for celebration once again...",
+        "🎉🏆 Time for celebration once again...",
         "",
-        f"We have together won the Best Group Award – {s['name']} | {s['country'] or 'India'}" if s["won_best_club"] else f"Results Released – {s['name']} | {s['country'] or 'India'}",
-        "",
-        f"Our {len(participants)} IIG Photographers won {total_awards} individual awards!",
-        ""
+        f"🏆 We have together won the Best Group Award – {s['name']} | {s['country'] or 'India'}" if s["won_best_club"] else f"🏅 Results Released – {s['name']} | {s['country'] or 'India'}",
     ]
+    if patronage_str:
+        lines.append(f"🎖️ Patronage: {patronage_str}")
+    lines.extend([
+        "",
+        f"📸 Our {len(participants)} IIG Photographers won {total_awards} individual awards!",
+        ""
+    ])
     for idx, p in enumerate(participants, 1):
         aw_cnt = int(p["awards_count"] or 0)
         medals = "🏅" * min(aw_cnt, 15) if aw_cnt > 0 else ""
