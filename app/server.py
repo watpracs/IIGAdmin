@@ -2334,9 +2334,12 @@ HTML_TEMPLATE = """
 
       shown.forEach(m => {
         const tr = document.createElement('tr');
-        const pBadge = m.iig_p_level !== 'None' ? `<span class="badge badge-iig">${m.iig_p_level}</span>` : `<span style="color:var(--text-muted);">-</span>`;
-        const sBadge = (m.iig_s_level !== 'None' && m.iig_s_level !== 'Opted Out') ? `<span class="badge badge-unlocked">${m.iig_s_level}</span>` : `<span style="color:var(--text-muted);">${m.opt_out_iigs ? 'Opted Out' : '-'}</span>`;
-        const rBadge = m.iig_r_level !== 'None' ? `<span class="badge badge-closing">${m.iig_r_level}</span>` : `<span style="color:var(--text-muted);">-</span>`;
+        const dispP = m.iig_p_level !== 'None' ? m.iig_p_level : m.awarded_iig_p_level;
+        const dispS = (m.iig_s_level !== 'None' && m.iig_s_level !== 'Opted Out') ? m.iig_s_level : m.awarded_iig_s_level;
+        const dispR = m.iig_r_level !== 'None' ? m.iig_r_level : m.awarded_iig_r_level;
+        const pBadge = dispP !== 'None' ? `<span class="badge badge-iig">${dispP}</span>` : `<span style="color:var(--text-muted);">-</span>`;
+        const sBadge = (dispS !== 'None' && !m.opt_out_iigs) ? `<span class="badge badge-unlocked">${dispS}</span>` : `<span style="color:var(--text-muted);">${m.opt_out_iigs ? 'Opted Out' : '-'}</span>`;
+        const rBadge = dispR !== 'None' ? `<span class="badge badge-closing">${dispR}</span>` : `<span style="color:var(--text-muted);">-</span>`;
         const statusBadge = m.opt_out_iigs
           ? '<span class="badge badge-pinned">Opted Out (X)</span>'
           : (m.inactive_over_90
